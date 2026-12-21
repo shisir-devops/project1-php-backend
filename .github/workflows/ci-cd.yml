@@ -1,0 +1,107 @@
+name: CI/CD - project1-php-backend
+
+on:
+  push:
+    branches: [develop, staging, main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Build only, or build and deploy to Swarm
+        type: choice
+        options: ["Build Only", "Build and Deploy"]
+        default: "Build Only"
+      image_tag:
+        description: Docker image tag (empty = short commit SHA)
+        type: string
+        default: ""
+      swarm_service:
+        description: Docker Swarm service name
+        type: string
+        default: project1-php_backend
+      trivy_exit_code:
+        description: 0 = report only, 1 = fail build on HIGH/CRITICAL
+        type: choice
+        options: ["0", "1"]
+        default: "0"
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ${{ vars.DOCKERHUB_USER }}/project1-php-backend
+  SONAR_PROJECT: project1-php-backend
+  SWARM_SERVICE: ${{ inputs.swarm_service || 'project1-php_backend' }}
+  TRIVY_EXIT_CODE: ${{ inputs.trivy_exit_code || '0' }}
+  # Push to main deploys automatically; manual runs deploy only when asked.
+  DEPLOY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.action == 'Build and Deploy' }}
+
+jobs:
+  build-and-deploy:
+    # Runs on YOUR machine (the Swarm manager that also hosts SonarQube),
+    # so it can reach http://127.0.0.1:9000 and `docker service update`.
+    runs-on: [self-hosted, linux]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4   # uses the built-in GITHUB_TOKEN, no PAT needed
+
+      - name: Compute image tag
+        run: |
+          TAG="${{ inputs.image_tag }}"
+          TAG="$(echo "${TAG:-${GITHUB_SHA::7}}" | xargs)"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "Image: ${IMAGE_NAME}:${TAG}"
+
+      - name: SonarQube scan
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+        run: |
+          docker run --rm \
+            --network host \
+            -e SONAR_TOKEN \
+            -v "$PWD:/usr/src" -w /usr/src \
+            sonarsource/sonar-scanner-cli \
+            -Dsonar.projectKey="${SONAR_PROJECT}" \
+            -Dsonar.sources=. \
+            -Dsonar.exclusions="vendor/**,node_modules/**,storage/**,bootstrap/cache/**" \
+            -Dsonar.host.url="${SONAR_HOST_URL}"
+
+      - name: Build image
+        run: docker build -t "${IMAGE_NAME}:${TAG}" .
+
+      - name: Trivy scan
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v trivy-cache:/root/.cache/trivy \
+            aquasec/trivy image \
+            --severity HIGH,CRITICAL \
+            --exit-code "${TRIVY_EXIT_CODE}" \
+            "${IMAGE_NAME}:${TAG}"
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USER }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push image
+        run: docker push "${IMAGE_NAME}:${TAG}"
+
+      - name: Deploy to Swarm
+        if: env.DEPLOY == 'true'
+        run: |
+          docker service update \
+            --with-registry-auth \
+            --image "${IMAGE_NAME}:${TAG}" \
+            "${SWARM_SERVICE}"
+
+      - name: Remove local image
+        if: success()
+        run: docker rmi -f "${IMAGE_NAME}:${TAG}" || true
+
+      - name: Docker logout
+        if: always()
+        run: docker logout || true
